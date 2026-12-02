@@ -27,6 +27,7 @@ stored-but-unusable credential.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 from dataclasses import dataclass
@@ -46,6 +47,11 @@ _MAX_RESULTS = 10
 # cannot hold a sign-in open. 20 pages of 10 is far beyond any real account.
 _MAX_PAGES = 20
 _TARGET = "AmazonCodeWhispererService.ListAvailableProfiles"
+# Waits before each retry of a throttled page. The CPS answers a burst with HTTP
+# 400 ``ThrottlingException``, and the lookup runs after the device code was
+# redeemed, so a throttle that ends the lookup loses the whole sign-in. The waits
+# add at most 7 s per page.
+_THROTTLE_RETRY_DELAYS_SECS: tuple[float, ...] = (1.0, 2.0, 4.0)
 
 # Control-plane (CPS) endpoints per region, mirroring kiro-cli's
 # ``Endpoint::cps_for_region``. Regions without a dedicated CPS fall back to
@@ -148,14 +154,50 @@ def cps_headers(target: str, access_token: str, *, token_type: str = "") -> dict
     return headers
 
 
+class _ThrottledError(ControlPlaneError):
+    """The CPS refused a page because the caller is sending too many requests."""
+
+
+def _is_throttle(status: int, text: str) -> bool:
+    """Whether a non-200 answer is a throttle: HTTP 429, or the AWS JSON 1.0
+    ``__type`` naming ``ThrottlingException`` (the CPS sends it with HTTP 400)."""
+    if status == 429:
+        return True
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return False
+    kind = data.get("__type") if isinstance(data, dict) else None
+    return isinstance(kind, str) and kind.rsplit("#", 1)[-1] == "ThrottlingException"
+
+
 async def _profiles_page(
     url: str, body: dict[str, object], headers: dict[str, str], session: aiohttp.ClientSession
 ) -> tuple[list[KiroProfile], str | None]:
-    """One ``ListAvailableProfiles`` page: its profiles and the next page's token.
+    """One ``ListAvailableProfiles`` page, retried with backoff while throttled.
+
+    A throttle that outlasts :data:`_THROTTLE_RETRY_DELAYS_SECS` raises like any
+    other refusal; every other failure raises at once.
+    """
+    for delay in _THROTTLE_RETRY_DELAYS_SECS:
+        try:
+            return await _profiles_page_once(url, body, headers, session)
+        except _ThrottledError as err:
+            logger.info(
+                "ListAvailableProfiles at %s throttled; retrying in %.0fs: %s", url, delay, err
+            )
+            await asyncio.sleep(delay)
+    return await _profiles_page_once(url, body, headers, session)
+
+
+async def _profiles_page_once(
+    url: str, body: dict[str, object], headers: dict[str, str], session: aiohttp.ClientSession
+) -> tuple[list[KiroProfile], str | None]:
+    """One ``ListAvailableProfiles`` request: its profiles and the next page's token.
 
     The token is ``None`` when the listing is complete. Raises ControlPlaneError on
-    a non-200, an undecodable or malformed body, or a ``nextToken`` that is not a
-    string.
+    a non-200 (``_ThrottledError`` for a throttle), an undecodable or malformed
+    body, or a ``nextToken`` that is not a string.
     """
     async with session.post(url, json=body, headers=headers, proxy=resolve_proxy(url)) as resp:
         if resp.status != 200:
@@ -166,9 +208,8 @@ async def _profiles_page(
                 text = await resp.text()
             except (ValueError, LookupError):
                 text = "<undecodable body>"
-            raise ControlPlaneError(
-                f"ListAvailableProfiles failed: HTTP {resp.status} {text[:500]}"
-            )
+            error = _ThrottledError if _is_throttle(resp.status, text) else ControlPlaneError
+            raise error(f"ListAvailableProfiles failed: HTTP {resp.status} {text[:500]}")
         try:
             # content_type=None: AWS JSON 1.0 replies carry
             # `application/x-amz-json-1.0`, which aiohttp's default

@@ -1211,6 +1211,53 @@ async def test_list_available_profiles_refuses_a_repeated_token():
     assert len(session.calls) == 4
 
 
+def _throttled(status: int = 400) -> _FakeResp:
+    return _FakeResp(
+        status,
+        '{"__type":"com.amazon.kiro.controlplane#ThrottlingException",'
+        '"message":"Too many requests, please wait before trying again."}',
+    )
+
+
+@pytest.fixture
+def _no_throttle_wait(monkeypatch):
+    monkeypatch.setattr(control_plane, "_THROTTLE_RETRY_DELAYS_SECS", (0.0, 0.0, 0.0))
+
+
+@pytest.mark.parametrize("status", [400, 429])
+@pytest.mark.asyncio
+async def test_list_available_profiles_retries_a_throttled_page(_no_throttle_wait, status):
+    """A throttle answered before the profile is read is retried, not a failed sign-in."""
+    session = _FakeSession(
+        [_throttled(status), _throttled(status), _page([{"arn": "arn:a"}]), _page([])]
+    )
+    listing = await control_plane.list_available_profiles("at", region="us-east-1", session=session)
+    assert [p.arn for p in listing.profiles] == ["arn:a"]
+    assert [u for u, _ in session.calls] == [_US_CPS, _US_CPS, _US_CPS, _EU_CPS]
+
+
+@pytest.mark.asyncio
+async def test_list_available_profiles_gives_up_on_a_lasting_throttle(_no_throttle_wait):
+    """A throttle that outlasts every retry fails like any refusal, after 1 + 3 tries."""
+    session = _FakeSession([_throttled() for _ in range(4)] + [_page([])])
+    with pytest.raises(control_plane.ControlPlaneError, match="ThrottlingException"):
+        await control_plane.list_available_profiles("at", region="us-east-1", session=session)
+    assert [u for u, _ in session.calls] == [_US_CPS] * 4 + [_EU_CPS]
+
+
+@pytest.mark.asyncio
+async def test_list_available_profiles_does_not_retry_other_refusals(_no_throttle_wait):
+    session = _FakeSession(
+        [
+            _FakeResp(400, '{"__type":"x#AccessDeniedException","message":"no"}'),
+            _FakeResp(400, '{"__type":"x#ThrottlingExceptionLike"}'),
+        ]
+    )
+    with pytest.raises(control_plane.ControlPlaneError, match="AccessDeniedException"):
+        await control_plane.list_available_profiles("at", region="us-east-1", session=session)
+    assert [u for u, _ in session.calls] == [_US_CPS, _EU_CPS]
+
+
 @pytest.mark.parametrize(
     "second_page",
     [
